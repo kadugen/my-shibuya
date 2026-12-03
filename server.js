@@ -7,6 +7,7 @@ const { scrapeSchedule } = require('./scraper');
 const { AXES } = require('./axes');
 const { getHistory, setHistory } = require('./storage');
 const concerts = require('./concerts');
+const discover = require('./discover');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -403,7 +404,8 @@ app.get('/api/album-art', async (req, res) => {
                 spotifyUrl: item.external_urls?.spotify,
             });
         } else {
-            res.json({ image: null });
+            // Not connected / no Spotify match — fall back to Deezer cover art
+            res.json({ image: await discover.albumArt(artist, album) });
         }
     } catch (err) {
         res.json({ image: null });
@@ -424,7 +426,8 @@ app.post('/api/album-art-batch', async (req, res) => {
                 return {
                     artist,
                     album,
-                    image: item?.images?.[1]?.url || item?.images?.[0]?.url || null,
+                    // Deezer fallback keeps art working when Spotify isn't connected
+                    image: item?.images?.[1]?.url || item?.images?.[0]?.url || await discover.albumArt(artist, album),
                     spotifyUri: item?.uri || null,
                 };
             } catch {
@@ -461,10 +464,51 @@ app.get('/api/resolve-album', async (req, res) => {
                 spotifyUri: item.uri,
             });
         } else {
-            res.json({});
+            // Not connected (or no Spotify hit) — resolve via Deezer so adding
+            // history works the same whether or not Spotify is connected
+            res.json((await discover.resolveAlbum(q)) || {});
         }
     } catch (err) {
         res.json({});
+    }
+});
+
+// Fresh Discover candidates, rebuilt on every visit from (a) what you've played
+// on Spotify lately, if connected, and (b) artists you rated highly at Shibuya.
+// The client sends its current history (it may include ratings made while
+// disconnected) and scores the results against your Vibe sliders.
+app.post('/api/discover', async (req, res) => {
+    const history = (Array.isArray(req.body?.history) ? req.body.history : []).slice(0, 500).map(f => ({
+        artist: String(f.artist || '').slice(0, 200),
+        album: String(f.album || '').slice(0, 200),
+        genres: Array.isArray(f.genres) ? f.genres.slice(0, 12).map(g => String(g).slice(0, 60)) : [],
+        rating: Math.max(1, Math.min(5, parseInt(f.rating) || 3)),
+    })).filter(f => f.artist);
+
+    try {
+        // Recent Spotify activity: last 50 plays (counted per artist) + short-term top artists
+        let recentArtists = [];
+        if (req.spotifyAccessToken) {
+            const [recent, topShort] = await Promise.all([
+                spotifyFetch(req, '/me/player/recently-played?limit=50'),
+                spotifyFetch(req, '/me/top/artists?limit=15&time_range=short_term'),
+            ]);
+            const plays = {};
+            (recent?.items || []).forEach(x => {
+                const name = x.track?.artists?.[0]?.name;
+                if (name) plays[name] = (plays[name] || 0) + 1;
+            });
+            (topShort?.items || []).forEach(a => { if (!(a.name in plays)) plays[a.name] = 0; });
+            recentArtists = Object.entries(plays)
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 25)
+                .map(([name, n]) => ({ name, plays: n }));
+        }
+        const result = await discover.buildCandidates({ recentArtists, history });
+        res.json({ ...result, spotifyConnected: !!req.spotifyAccessToken, recentArtistCount: recentArtists.length });
+    } catch (err) {
+        console.error('Discover error:', err.message);
+        res.status(500).json({ error: 'Failed to build recommendations' });
     }
 });
 

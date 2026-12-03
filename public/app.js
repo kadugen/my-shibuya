@@ -49,7 +49,7 @@ async function init() {
     }
 
     renderUpcoming('all');
-    renderDiscover();
+    loadDiscover();
     renderHistory();
 
     setupTour();
@@ -79,6 +79,9 @@ function showLogoutModal() {
         // previous user's data (server is the real per-account record).
         localStorage.removeItem(STORAGE_KEY);
         localStorage.removeItem(PREFS_KEY);
+        localStorage.removeItem(HISTORY_DIRTY_KEY);
+        localStorage.removeItem(HISTORY_SYNCED_KEY);
+        localStorage.removeItem(DISCOVER_SEEN_KEY);
         fetch('/api/logout', { method: 'POST' }).then(() => { window.location.href = '/login'; });
     }
 }
@@ -365,7 +368,7 @@ function calculateScore(event) {
     const seen = new Set();
     const uniqueReasons = reasons.filter(r => (seen.has(r) ? false : seen.add(r)));
 
-    return { score: Math.min(99, Math.max(5, score)), reasons: uniqueReasons.slice(0, 3) };
+    return { score: Math.min(99, Math.max(5, score)), reasons: uniqueReasons.slice(0, 3), intent: hasPrefs ? intentFrac : null };
 }
 
 function guessGenres(event) {
@@ -597,43 +600,163 @@ const discoverAlbums = [
     {artist:"Robyn",title:"Body Talk",genres:['dance-pop','electropop','pop'],description:"Heartbroken bangers, wall to wall."},
 ];
 
-const DISCOVER_SHOW = 10; // how many top matches to surface
+const DISCOVER_SHOW = 10;      // how many top matches to surface
+const DISCOVER_PER_SEED = 3;   // max picks inspired by any one seed artist (variety)
+const DISCOVER_SEEN_KEY = 'my-shibuya-discover-seen'; // { albumKey: visitNumber }
+let discoverData = null;       // last /api/discover response
+let discoverReq = 0;           // guards against out-of-order responses
+let discoverJitter = {};       // per-visit tie-break noise, stable across rescoring
+let discoverVisit = 0;
+let discoverSeen = {};         // seen-map as of this visit (for stable rescoring)
+const discoverArt = {};        // albumKey -> { image, spotifyUri }
 
-async function renderDiscover() {
+// Called every time the Discover tab is opened (and on page load). Rebuilds the
+// candidate pool from your latest Spotify plays + Shibuya ratings, then scores
+// it against your Vibe. Each visit draws a fresh set of seeds, so picks rotate.
+async function loadDiscover() {
     const container = document.getElementById('discoverContainer');
+    const seq = ++discoverReq;
+    if (!discoverData) container.innerHTML = '<div class="loading">Checking your recent listening, ratings, and vibe…</div>';
+    else container.querySelector('.discover-refresh')?.classList.add('spinning');
 
-    // Exclude albums already in the user's Shibuya history (no point recommending
-    // what they've already heard/rated).
-    const heard = new Set(loadFeedback().map(f => `${lc(f.artist)}|${lc(f.album)}`));
-    const pool = discoverAlbums.filter(a => !heard.has(`${lc(a.artist)}|${lc(a.title)}`));
-
-    // Give each album axis positions so the Vibe sliders actually move it, then
-    // score with the SAME engine as the calendar (history + vibe + genre).
-    const scored = pool
-        .map(a => ({ ...a, axes: a.axes || axesFromGenres(a.genres), ...calculateScore(a) }))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, DISCOVER_SHOW);
-
-    // Fetch art only for what we'll actually show
-    const artResults = await fetchJSON('/api/album-art-batch', {
-        method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({albums:scored.map(a=>({artist:a.artist,album:a.title}))}),
+    const data = await fetchJSON('/api/discover', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ history: loadFeedback() }),
     });
-    if(Array.isArray(artResults)){artResults.forEach(r=>{const a=scored.find(x=>x.artist===r.artist&&x.title===r.album);if(a&&r.image){a.image=r.image;a.spotifyUri=r.spotifyUri;}});}
+    if (seq !== discoverReq) return; // a newer visit superseded this one
 
-    let html = '<div class="section-header">Albums matched to your vibe — off the calendar</div>';
-    scored.forEach(album => {
+    discoverData = {
+        seeds: Array.isArray(data.seeds) ? data.seeds : [],
+        candidates: Array.isArray(data.candidates) ? data.candidates : [],
+        failed: !Array.isArray(data.candidates),
+    };
+
+    // New visit: fresh tie-break noise, and remember what was shown recently so
+    // the next visit leans toward albums you haven't seen yet.
+    let seen = {};
+    try { seen = JSON.parse(localStorage.getItem(DISCOVER_SEEN_KEY)) || {}; } catch {}
+    discoverVisit = Math.max(0, ...Object.values(seen)) + 1;
+    discoverJitter = {};
+    discoverSeen = { ...seen };
+    const shown = renderDiscover();
+    shown.forEach(k => { seen[k] = discoverVisit; });
+    // Keep only the last few visits' worth
+    Object.keys(seen).forEach(k => { if (discoverVisit - seen[k] > 4) delete seen[k]; });
+    localStorage.setItem(DISCOVER_SEEN_KEY, JSON.stringify(seen));
+}
+
+// Similarity boost for a dynamic candidate: how strongly is it tied to artists
+// you've played lately or loved at Shibuya?
+function similarityFor(album) {
+    const because = album.because || [];
+    if (!because.length) return { sim: 0, reason: null };
+    const strength = { both: 0.65, loved: 0.6, recent: 0.5 };
+    const best = because.reduce((a, b) => (strength[b.source] || 0) > (strength[a.source] || 0) ? b : a);
+    const sim = Math.min(0.8, (strength[best.source] || 0.4) + 0.1 * (because.length - 1));
+    const names = because.map(b => b.name);
+    const who = names.length > 1 ? `${names[0]} & ${names[1]}` : names[0];
+    const reason = best.source === 'recent' ? `Like ${who}, which you've played lately`
+        : best.source === 'both' ? `Like ${who} — loved at Shibuya, still on rotation`
+        : `Because you loved ${who} at Shibuya`;
+    return { sim, reason };
+}
+
+// Score + render from the current candidate pool. Cheap and synchronous, so the
+// Vibe sliders and rating changes can call it on every input without refetching.
+// Returns the album keys it displayed.
+function renderDiscover(opts = {}) {
+    const container = document.getElementById('discoverContainer');
+    if (!discoverData) return [];
+    const seen = opts.seen || discoverSeen;
+    const feedback = loadFeedback();
+    const heard = new Set(feedback.map(historyKey));
+    const keyOf = a => `${lc(a.artist)}|${lc(a.title)}`;
+
+    // Fresh, personalized candidates first; the curated pool backs them up (and is
+    // all there is for a brand-new visitor with no history and no Spotify).
+    const byKey = new Map();
+    [...discoverData.candidates, ...discoverAlbums].forEach(a => { if (!byKey.has(keyOf(a))) byKey.set(keyOf(a), a); });
+    const pool = [...byKey.values()].filter(a => !heard.has(keyOf(a)));
+
+    const scored = pool.map(a => {
+        const k = keyOf(a);
+        const base = calculateScore({ ...a, axes: a.axes || axesFromGenres(a.genres) });
+        let score = base.score;
+        const reasons = [...base.reasons];
+        const { sim, reason } = similarityFor(a);
+        if (sim > 0) {
+            // A vibe clash shrinks the similarity boost: "like an artist you love"
+            // shouldn't override "the opposite of how you want to listen".
+            const vibeFit = base.intent == null ? 1 : Math.max(0, Math.min(1, base.intent * 2 - 0.5));
+            const boost = sim * 0.5 * vibeFit;
+            score = Math.round(100 * (1 - (1 - score / 100) * (1 - boost)));
+            reasons.unshift(reason);
+        }
+        if (discoverJitter[k] == null) discoverJitter[k] = (Math.random() - 0.5) * 8;
+        // Ranking only (not displayed): slight jitter, and a nudge away from
+        // albums shown on the last couple of visits so picks keep rotating.
+        const recency = seen[k] ? Math.max(0, 3 - (discoverVisit - seen[k])) * 4 : 0;
+        return { ...a, score: Math.min(99, Math.max(5, score)), reasons: [...new Set(reasons)].slice(0, 3), rank: score + discoverJitter[k] - recency };
+    }).sort((a, b) => b.rank - a.rank);
+
+    // Variety: one album per artist, at most DISCOVER_PER_SEED per seed artist
+    const picks = [], perArtist = new Set(), perSeed = {};
+    for (const a of scored) {
+        if (picks.length >= DISCOVER_SHOW) break;
+        if (perArtist.has(lc(a.artist))) continue;
+        const seed = a.because?.[0]?.name;
+        if (seed && (perSeed[seed] || 0) >= DISCOVER_PER_SEED) continue;
+        perArtist.add(lc(a.artist));
+        if (seed) perSeed[seed] = (perSeed[seed] || 0) + 1;
+        picks.push(a);
+    }
+
+    // Header: say exactly what this round was built from
+    const recent = discoverData.seeds.filter(s => s.source !== 'loved').map(s => s.name);
+    const loved = discoverData.seeds.filter(s => s.source !== 'recent').map(s => s.name);
+    const prefsOn = hasPreferences();
+    const basis = [];
+    if (recent.length) basis.push(`your recent Spotify plays (${recent.slice(0, 3).map(esc).join(', ')})`);
+    if (loved.length) basis.push(`Shibuya favorites (${loved.slice(0, 3).map(esc).join(', ')})`);
+    if (prefsOn) basis.push('your Vibe settings');
+    let note = basis.length ? `Fresh picks based on ${basis.join(' + ')}` : 'Albums matched to your vibe — off the calendar';
+    if (!discoverData.seeds.length) {
+        note += isAuthenticated
+            ? '. Rate a few Shibuya sessions 4+ to personalize this further.'
+            : '. Connect Spotify or rate a few Shibuya sessions for personalized picks.';
+    }
+    if (discoverData.failed) note += ' (Couldn\'t reach the recommendation service — showing the curated list.)';
+
+    let html = `<div class="section-header discover-header"><span>${note}</span><button class="discover-refresh" title="New picks">↻</button></div>`;
+    picks.forEach(album => {
+        const k = keyOf(album);
+        const art = discoverArt[k] || {};
+        const image = album.image || art.image;
         const color = getScoreColor(album.score);
         const circ = 2*Math.PI*18, offset = circ-(album.score/100)*circ;
-        const link = album.spotifyUri||`spotify:search:${encodeURIComponent(album.artist+' '+album.title)}`;
-        const art = album.image?`<img src="${album.image}" alt="">`  :placeholderArt(album.artist,album.title);
-        // Live reasons from the scoring engine (falls back to the description)
-        const reasonTags = (album.reasons && album.reasons.length)
-            ? album.reasons.map(r=>`<span class="match-reason feedback">${r}</span>`).join('')
-            : '';
-        html += `<div class="card"><a href="${link}" class="album-art-link">${art}</a><div class="card-info"><div class="card-title">${album.title}</div><div class="card-artist">${album.artist}</div><div class="card-desc">${album.description}</div><div class="genre-tags">${album.genres.map(g=>`<span class="genre-tag">${g}</span>`).join('')}</div><div class="match-reasons">${reasonTags}</div></div><div class="score-container"><div class="score-ring"><svg viewBox="0 0 40 40"><circle class="score-ring-bg" cx="20" cy="20" r="18"/><circle class="score-ring-fill" cx="20" cy="20" r="18" style="stroke:${color};stroke-dasharray:${circ};stroke-dashoffset:${offset}"/></svg><span class="score-number" style="color:${color}">${album.score}</span></div><span class="score-label">Score</span></div></div>`;
+        const link = art.spotifyUri || `spotify:search:${encodeURIComponent(album.artist+' '+album.title)}`;
+        const artHtml = image ? `<img src="${safeUrl(image)}" alt="">` : placeholderArt(album.artist, album.title);
+        const desc = album.description || '';
+        const reasonTags = (album.reasons || []).map(r => `<span class="match-reason feedback">${esc(r)}</span>`).join('');
+        html += `<div class="card"><a href="${esc(link)}" class="album-art-link">${artHtml}</a><div class="card-info"><div class="card-title">${esc(album.title)}</div><div class="card-artist">${esc(album.artist)}</div>${desc?`<div class="card-desc">${esc(desc)}</div>`:''}<div class="genre-tags">${(album.genres||[]).slice(0,4).map(g=>`<span class="genre-tag">${esc(g)}</span>`).join('')}</div><div class="match-reasons">${reasonTags}</div></div><div class="score-container"><div class="score-ring"><svg viewBox="0 0 40 40"><circle class="score-ring-bg" cx="20" cy="20" r="18"/><circle class="score-ring-fill" cx="20" cy="20" r="18" style="stroke:${color};stroke-dasharray:${circ};stroke-dashoffset:${offset}"/></svg><span class="score-number" style="color:${color}">${album.score}</span></div><span class="score-label">Score</span></div></div>`;
     });
     container.innerHTML = html;
+    container.querySelector('.discover-refresh')?.addEventListener('click', loadDiscover);
+
+    // Fill in missing art once (cached), then re-render
+    const needArt = picks.filter(a => !a.image && !discoverArt[keyOf(a)]);
+    if (needArt.length) {
+        needArt.forEach(a => { discoverArt[keyOf(a)] = {}; });
+        fetchJSON('/api/album-art-batch', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ albums: needArt.map(a => ({ artist: a.artist, album: a.title })) }),
+        }).then(results => {
+            if (!Array.isArray(results)) return;
+            results.forEach(r => { discoverArt[`${lc(r.artist)}|${lc(r.album)}`] = { image: r.image, spotifyUri: r.spotifyUri }; });
+            renderDiscover();
+        });
+    }
+    return picks.map(keyOf);
 }
 
 // ============================================================
@@ -741,7 +864,7 @@ async function renderHistory() {
     if (historySort==='alpha') sorted.sort((a,b)=>a.artist.localeCompare(b.artist));
     else sorted.sort((a,b)=>b.rating-a.rating||a.artist.localeCompare(b.artist));
 
-    let html = `<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 0 12px"><span style="font-size:0.65rem;color:var(--text-secondary)">${feedback.length} sessions</span><div style="display:flex;gap:6px"><button class="sort-btn ${historySort==='rating'?'active':''}" data-sort="rating">By Rating</button><button class="sort-btn ${historySort==='alpha'?'active':''}" data-sort="alpha">A–Z</button></div></div>`;
+    let html = `<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 0 12px"><span style="font-size:0.65rem;color:var(--text-secondary)">${feedback.length} sessions${isAuthenticated?'':' · saved on this device — connect Spotify to sync across devices'}</span><div style="display:flex;gap:6px"><button class="sort-btn ${historySort==='rating'?'active':''}" data-sort="rating">By Rating</button><button class="sort-btn ${historySort==='alpha'?'active':''}" data-sort="alpha">A–Z</button></div></div>`;
 
     sorted.forEach(entry => {
         const cached = historyArtCache[`${entry.artist}|${entry.album}`];
@@ -756,7 +879,7 @@ async function renderHistory() {
 
     container.querySelectorAll('.sort-btn').forEach(b=>b.addEventListener('click',()=>{historySort=b.dataset.sort;renderHistory();}));
     container.querySelectorAll('.rating-btn').forEach(b=>b.addEventListener('click',()=>{const d=loadFeedback();d[parseInt(b.dataset.idx)].rating=parseInt(b.dataset.r);saveFeedback(d);renderHistory();renderUpcoming(getCurrentFilter());renderDiscover();}));
-    container.querySelectorAll('.delete-btn').forEach(b=>b.addEventListener('click',()=>{if(!confirm('Remove this session?'))return;const d=loadFeedback();d.splice(parseInt(b.dataset.idx),1);saveFeedback(d);renderHistory();renderUpcoming(getCurrentFilter());}));
+    container.querySelectorAll('.delete-btn').forEach(b=>b.addEventListener('click',()=>{if(!confirm('Remove this session?'))return;const d=loadFeedback();d.splice(parseInt(b.dataset.idx),1);saveFeedback(d);renderHistory();renderUpcoming(getCurrentFilter());renderDiscover();}));
 
     document.getElementById('addBtn')?.addEventListener('click', async ()=>{
         const input = prompt('Artist and album (e.g. "led zepelin houses of the holy"):');
@@ -777,43 +900,74 @@ async function renderHistory() {
         const d = loadFeedback();
         d.push({artist, album, genres, rating: Math.max(1,Math.min(5,rating))});
         saveFeedback(d);
-        renderHistory(); renderUpcoming(getCurrentFilter());
+        renderHistory(); renderUpcoming(getCurrentFilter()); renderDiscover();
     });
 }
 
 // ============================================================
 // FEEDBACK PERSISTENCE
 // ============================================================
-// History belongs to the logged-in Spotify account and lives SERVER-SIDE, so it
-// follows the user across devices. localStorage is only a synchronous local
-// cache: loadFeedback() reads it (keeping every call site simple), saveFeedback()
-// writes it AND pushes to the server. On login we pull the server copy first.
+// History is ALWAYS saved in this browser (localStorage), connected or not, and
+// additionally synced SERVER-SIDE to the Spotify account so it follows you
+// across devices. Anything added while disconnected (or while a sync failed) is
+// flagged "dirty"; on the next connect it's MERGED into the server copy instead
+// of being overwritten by it.
+const HISTORY_DIRTY_KEY = 'my-shibuya-history-dirty';   // '1' = local has unsynced changes
+const HISTORY_SYNCED_KEY = 'my-shibuya-history-synced'; // set once this browser has synced
 let serverHistoryLoaded = false; // true once we've synced from the server this session
+let historySaveSeq = 0;
 
 function loadFeedback(){try{return JSON.parse(localStorage.getItem(STORAGE_KEY))||[];}catch{return[];}}
 
 function saveFeedback(d){
     localStorage.setItem(STORAGE_KEY, JSON.stringify(d));
-    // Push to server when authenticated (fire-and-forget; local cache is source
-    // of truth for this tab, server is the cross-device record).
-    if (isAuthenticated) {
-        fetch('/api/history', {
-            method:'PUT', headers:{'Content-Type':'application/json'},
-            body: JSON.stringify({ history: d }),
-        }).catch(()=>{});
-    }
+    localStorage.setItem(HISTORY_DIRTY_KEY, '1'); // cleared once the server confirms
+    if (isAuthenticated) pushHistory(d);
 }
 
-// Pull the user's server-side history into the local cache after login. Server
-// is authoritative on load, so a fresh device/browser shows their real history.
+async function pushHistory(d){
+    const seq = ++historySaveSeq;
+    try {
+        const r = await fetch('/api/history', {
+            method:'PUT', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ history: d }),
+        });
+        // Only clear the flag if no newer save started meanwhile
+        if (r.ok && seq === historySaveSeq) localStorage.removeItem(HISTORY_DIRTY_KEY);
+        return r.ok;
+    } catch { return false; }
+}
+
+const historyKey = f => `${lc(f.artist)}|${lc(f.album)}`;
+
+// Union of server + local history. Local wins on the same album (it holds the
+// most recent edit), and local-only entries are kept.
+function mergeHistory(server, local){
+    const out = new Map();
+    (server||[]).forEach(f => out.set(historyKey(f), f));
+    (local||[]).forEach(f => out.set(historyKey(f), f));
+    return [...out.values()];
+}
+
+// After connecting: pull the account's server history. If this browser has
+// unsynced entries (added while disconnected, or never synced before), merge
+// them in and push the result back — nothing added offline is lost.
 async function syncHistoryFromServer(){
     const resp = await fetchJSON('/api/history');
-    if (resp && Array.isArray(resp.history)) {
+    if (!resp || !Array.isArray(resp.history)) return false;
+    const local = loadFeedback();
+    const hasUnsynced = local.length && (localStorage.getItem(HISTORY_DIRTY_KEY) === '1' || !localStorage.getItem(HISTORY_SYNCED_KEY));
+    if (hasUnsynced) {
+        const merged = mergeHistory(resp.history, local);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        await pushHistory(merged);
+    } else {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(resp.history));
-        serverHistoryLoaded = true;
-        return true;
+        localStorage.removeItem(HISTORY_DIRTY_KEY);
     }
-    return false;
+    localStorage.setItem(HISTORY_SYNCED_KEY, '1');
+    serverHistoryLoaded = true;
+    return true;
 }
 
 // ============================================================
@@ -930,6 +1084,7 @@ function setupNavigation() {
         document.getElementById('upcomingFilters').classList.toggle('active', tab.dataset.view==='upcoming');
         document.getElementById('concertFilters').classList.toggle('active', tab.dataset.view==='concerts');
         if (tab.dataset.view==='concerts') loadConcerts(); // lazy: only pull when first opened
+        if (tab.dataset.view==='discover') loadDiscover(); // fresh recommendations every visit
         window.scrollTo(0,0);});});
     document.querySelectorAll('#upcomingFilters .filter-tab').forEach(tab=>{tab.addEventListener('click',()=>{document.querySelectorAll('#upcomingFilters .filter-tab').forEach(t=>t.classList.remove('active'));tab.classList.add('active');renderUpcoming(tab.dataset.filter);});});
     document.querySelectorAll('#concertFilters .filter-tab').forEach(tab=>{tab.addEventListener('click',()=>{document.querySelectorAll('#concertFilters .filter-tab').forEach(t=>t.classList.remove('active'));tab.classList.add('active');renderConcerts();});});
